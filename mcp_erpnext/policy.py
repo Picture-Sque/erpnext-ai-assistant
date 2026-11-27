@@ -461,6 +461,16 @@ def authorize_tool_call(
             m = args.get("metric")
             allowed = {f for f in (gb, m) if isinstance(f, str) and f}
             sort_dec = validate_sort(sort_val, allowed_fields=allowed if allowed else None)
+            if not sort_dec and allowed:
+                # A model usually reaches for an alias such as "count desc". Say what is accepted so one retry fixes it.
+                example = m if isinstance(m, str) and m else gb
+                sort_dec = PolicyDecision.deny(
+                    reason=sort_dec.reason,
+                    public_message=(
+                        f"Invalid sort parameter. Sort by the group_by field ('{gb}') or the metric field ('{m}') "
+                        f"followed by asc or desc, for example '{example} desc' to order by the computed value."
+                    ),
+                )
         else:
             sort_dec = validate_sort(sort_val)
         if not sort_dec:

@@ -184,3 +184,27 @@ class TestHttpSignIn:
     def test_the_health_check_stays_open(self):
         with TestClient(self.app()) as client:
             assert client.get("/health").status_code == 200
+
+
+class TestAggregateSortHint:
+    """Seen in the first real Claude Code session: it sorted by the alias 'count desc', was refused with a bare
+    'Invalid sort parameter', and had to guess again. The refusal now says what is accepted."""
+
+    def test_an_alias_sort_is_refused_with_the_accepted_form(self):
+        res = dispatch_tool("aggregate", {"doctype": "Sales Order", "group_by": "customer", "metric": "name",
+                                          "aggregation_fn": "count", "sort": "count desc"}, READ_CTX)
+        assert res["status"] == "permission_denied"
+        assert "'customer'" in res["error"] and "'name'" in res["error"] and "name desc" in res["error"]
+
+    def test_the_accepted_forms_still_work(self):
+        ok = {"status": "success", "data": [], "error": None, "has_more": False, "success": True}
+        for sort in ("name desc", "customer asc", "name"):
+            with patch.object(crud, "aggregate", return_value=ok):
+                res = dispatch_tool("aggregate", {"doctype": "Sales Order", "group_by": "customer", "metric": "name",
+                                                  "aggregation_fn": "count", "sort": sort}, READ_CTX)
+            assert res["status"] == "success", sort
+
+    def test_the_tool_schema_explains_sort(self):
+        from mcp_erpnext.schemas import TOOL_INPUT_SCHEMAS
+        text = TOOL_INPUT_SCHEMAS["aggregate"].model_json_schema()["properties"]["sort"]["description"]
+        assert "group_by field or the metric field" in text

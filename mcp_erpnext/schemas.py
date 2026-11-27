@@ -78,7 +78,7 @@ class AggregateInput(BaseToolModel):
     filters: Optional[Union[Dict[str, Any], List[Any]]] = Field(
         default=None, description="Optional filter dictionary or list of expressions."
     )
-    sort: Optional[str] = Field(default=None, min_length=1, description="Sort specification (metric or group).")
+    sort: Optional[str] = Field(default=None, min_length=1, description="Sort as '<field> asc|desc' where field is the group_by field or the metric field; sorting by the metric field orders by the computed value (for example 'name desc' when counting names). Aliases such as 'count' are not accepted.")
     limit: Optional[int] = Field(default=None, ge=0, description="Maximum number of aggregate groups to return.")
     parent_doctype: Optional[str] = Field(default=None, min_length=1, description="Parent DocType if aggregating child table.")
 

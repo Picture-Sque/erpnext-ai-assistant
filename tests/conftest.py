@@ -51,6 +51,18 @@ _LEGACY_TEST_DOCTYPES = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _mcp_audit_never_touches_the_real_database(monkeypatch):
+    """
+    MCP calls are audited. A test that clears os.environ (or starts a server with its own environment) would fall back
+    to the real agent/audit_log.db, so pin the path to the test database whatever the environment says.
+    """
+    from mcp_erpnext import audit
+
+    test_path = os.environ.get("SQLITE_AUDIT_DB_PATH") or os.path.join(tempfile.gettempdir(), "erpnext_assistant_test_audit.db")
+    monkeypatch.setattr(audit, "audit_db_path", lambda: os.environ.get("MCP_AUDIT_DB_PATH") or test_path)
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",
