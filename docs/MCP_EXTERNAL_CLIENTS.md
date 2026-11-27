@@ -39,10 +39,16 @@ It lives in the chat assistant (the LangGraph workflow), not in the MCP server. 
 | Name to ID resolution (a customer or item named loosely) | `search_document` only | Say in the instructions to search first, then read by exact name |
 | Yes/No confirmation, stale-document check, duplicate checks | Not needed while read-only | Server-side prepare and execute, only if writes are ever opened |
 | Conversions, submit offers, the write registry | Registry and script block apply to every caller; conversion is chat-only | Keep chat-only |
-| Audit log with user and request id (`agent/audit_logger.py`) | None for MCP calls | Add an audit entry per MCP call (the package cannot import the agent, so move the logger or inject one) |
+| Audit log with user and request id (`agent/audit_logger.py`) | Done: every MCP call is recorded (see Audit trail below) | None |
 | Answer formatting, follow-ups, compound requests | The model does this itself | None |
 | Default company and warehouse | Shared (in `mcp_erpnext`) | None |
 | Discovery of what exists | Nothing lists doctypes or reports | Add a `list_reports` tool or resource, and a short doctype and field guide |
+
+## Audit trail
+
+Every tool call that reaches the MCP server is recorded, allowed or refused, in the same `audit_log` table the chat assistant uses (file from `SQLITE_AUDIT_DB_PATH`, or `MCP_AUDIT_DB_PATH` to use another; default `agent/audit_log.db`). The operation is `mcp:<tool>`, so `WHERE operation LIKE 'mcp:%'` shows only external use. Each row has the user from the verified token, the DocType and record, the outcome (`success`, `denied` or `failed`), a request id, and a details field with the tool, the arguments (credentials masked, cut to 500 characters), the status, how many rows came back, the time taken, the name of the connecting client, and how ERPNext was reached (`identity`: `user-session` for a real signed-in person, `service-key` for the shared key as in STDIO, or `none`). Returned data is never stored. Refused writes, blocked doctypes, schema errors and unknown tools are all recorded. Writing the row is best effort and never changes or blocks the answer.
+
+Not covered: sign-in failures at the HTTP layer (a 401 happens before any tool call, so no row is written; logging them would let an unauthenticated caller fill the database), and there is no retention or tamper protection, as for the chat assistant's log. Calls made by the chat assistant's own MCP backend (`TOOL_BACKEND=mcp`) are recorded too; filter on the client name in details if you want them apart.
 
 ## Not verified
 

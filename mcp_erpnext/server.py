@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import sys
+import time
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 import jwt
@@ -33,7 +34,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.types import Receive, Scope, Send
 
-from mcp_erpnext import crud
+from mcp_erpnext import audit, crud
 from mcp_erpnext import reports
 from mcp_erpnext.client import Credentials, ERPNextClient, is_strict_identity
 from mcp_erpnext.errors import ERPNextConfigError, ERPNextError
@@ -396,6 +397,21 @@ def dispatch_tool(
         }
 
 
+def _client_name(server_ctx: Any) -> Optional[str]:
+    """The name the connecting program gave itself (for example claude-code), if the SDK exposes it."""
+    for path in (("session", "client_params"), ("connection", "client_params"), ("client_params",)):
+        obj = server_ctx
+        for attr in path:
+            obj = getattr(obj, attr, None)
+            if obj is None:
+                break
+        info = getattr(obj, "client_info", None) if obj is not None else None
+        name = getattr(info, "name", None)
+        if isinstance(name, str) and name:
+            return name
+    return None
+
+
 def create_server(
     server_name: str = "erpnext-mcp-server",
     default_context: Optional[RequestContext] = None,
@@ -435,12 +451,17 @@ def create_server(
 
         ctx = current_request_context.get() or default_context or get_default_context()
         token = current_request_context.set(ctx)
+        started = time.perf_counter()
         try:
             result = await asyncio.to_thread(dispatch_tool, tool_name, arguments, ctx, client)
         finally:
             current_request_context.reset(token)
 
         result = add_guidance(result)
+        # Record the call, allowed or refused. Best effort: this never raises and never changes the answer.
+        await asyncio.to_thread(
+            audit.log_call, tool_name, arguments, result, ctx, _client_name(server_ctx), (time.perf_counter() - started) * 1000.0
+        )
         is_error = result.get("status") in ERROR_STATUSES
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=json.dumps(result, indent=2))],
