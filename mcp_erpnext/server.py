@@ -106,6 +106,42 @@ TOOL_METADATA: Dict[str, Dict[str, str]] = {
     },
 }
 
+SERVER_INSTRUCTIONS = (
+    "ERPNext data server. Read questions only: use get_list, get_document, search_document, get_count, aggregate and "
+    "run_report. This connection is read-only, so documents cannot be created, changed, submitted, cancelled or deleted "
+    "through it; if the user asks for that, say so once and tell them to make the change in ERPNext or in the ERPNext "
+    "assistant, which asks for a Yes before any change. Only the DocTypes named in the tool descriptions can be read, and "
+    "scripts, settings and workflows are never available. If a tool returns permission_denied or system_error, report it "
+    "to the user instead of calling the same tool again with the same input, and do not page through results more than "
+    "needed: ask for a narrower question instead."
+)
+
+READ_ONLY_WRITE_MESSAGE = (
+    "This connection is in read-only mode, so no document can be created, changed, submitted, cancelled or deleted here. "
+    "Do not retry. Tell the user to make this change in ERPNext or in the ERPNext assistant."
+)
+
+NO_SESSION_MESSAGE = (
+    "This connection has no ERPNext session, so no data can be read. Do not retry. Tell the user to get a fresh access "
+    "token from ERPNext (the get_readonly_auth_token method, while signed in) and reconnect with it."
+)
+
+TOKEN_HELP = " Get a new token from ERPNext Desk (get_readonly_auth_token, while signed in) and reconnect."
+
+
+def add_guidance(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Make a failure tell the model what to do next, so it reports it instead of calling the tool again."""
+    error = str(result.get("error") or "")
+    if result.get("status") in ERROR_STATUSES and (
+        "No per-user credentials" in error or "Strict identity enforcement" in error or "No request context is active" in error
+    ):
+        result = dict(result, error=NO_SESSION_MESSAGE)
+    return result
+
+
+# Envelope statuses that a client should treat as a failed tool call rather than a normal answer.
+ERROR_STATUSES = frozenset({"error", "permission_denied", "system_error"})
+
 SENSITIVE_PATTERNS = [
     re.compile(r"(token\s+)([a-zA-Z0-9_-]+):([a-zA-Z0-9_-]+)", re.IGNORECASE),
     re.compile(r"(Bearer\s+)([a-zA-Z0-9._-]+)", re.IGNORECASE),
@@ -246,7 +282,10 @@ def dispatch_tool(
     # Step 2: Authorize tool call via shared security policy
     decision = authorize_tool_call(ctx, tool_name, validated_args)
     if not decision.allowed:
-        return denied_envelope(decision)
+        envelope = denied_envelope(decision)
+        if tool_name in WRITE_TOOLS and ctx.read_only:
+            envelope["error"] = READ_ONLY_WRITE_MESSAGE  # tell the model to stop, not just that it was refused
+        return envelope
 
     # Step 3: Dispatch to business logic
     try:
@@ -366,15 +405,23 @@ def create_server(
     Create and configure an MCP Server instance with all 11 ERPNext tools.
     """
     async def handle_list_tools(req_ctx, params) -> types.ListToolsResult:
+        # A read-only connection is not offered the write tools: a model that is shown a tool tries to use it, and
+        # every call would only be refused.
+        list_ctx = current_request_context.get() or default_context or get_default_context()
+        visible = [t for t in ALL_TOOLS if not (list_ctx.read_only and t in WRITE_TOOLS)]
+        readable = ", ".join(sorted(d for d in crud.get_allowed_doctypes()))
         tool_list: List[types.Tool] = []
-        for tool_name in ALL_TOOLS:
+        for tool_name in sorted(visible, key=lambda t: (t in WRITE_TOOLS, t)):
             meta = TOOL_METADATA.get(tool_name, {})
             schema_model = TOOL_INPUT_SCHEMAS.get(tool_name)
             input_schema = schema_model.model_json_schema() if schema_model else {"type": "object"}
+            description = meta.get("description", f"ERPNext {tool_name} tool")
+            if tool_name in READ_TOOLS and tool_name != "run_report":
+                description += f" Readable DocTypes: {readable}."
             tool_list.append(
                 types.Tool(
                     name=tool_name,
-                    description=meta.get("description", f"ERPNext {tool_name} tool"),
+                    description=description,
                     inputSchema=input_schema,
                 )
             )
@@ -393,7 +440,8 @@ def create_server(
         finally:
             current_request_context.reset(token)
 
-        is_error = result.get("status") == "error"
+        result = add_guidance(result)
+        is_error = result.get("status") in ERROR_STATUSES
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=json.dumps(result, indent=2))],
             is_error=is_error,
@@ -401,6 +449,7 @@ def create_server(
 
     return Server(
         name=server_name,
+        instructions=SERVER_INSTRUCTIONS,
         on_list_tools=handle_list_tools,
         on_call_tool=handle_call_tool,
     )
@@ -431,7 +480,26 @@ class BearerAuthMiddleware:
             await self.app(scope, receive, send)
             return
 
+        original_send = send
+
+        async def send(message):  # noqa: F811 - every 401 carries a Bearer challenge, as clients expect
+            if message.get("type") == "http.response.start" and message.get("status") == 401:
+                headers = list(message.get("headers") or [])
+                if not any(k.lower() == b"www-authenticate" for k, _ in headers):
+                    headers.append((b"www-authenticate", b'Bearer realm="erpnext-mcp"'))
+                message = dict(message, headers=headers)
+            await original_send(message)
+
         path = scope.get("path", "")
+        if path.startswith("/.well-known/"):
+            # This server does not use OAuth. A plain 404 tells a client to use the Bearer token it was given
+            # instead of starting a sign-in flow that can never finish.
+            response = JSONResponse(
+                {"detail": "OAuth is not used here. Send the access token as 'Authorization: Bearer <token>'."},
+                status_code=404,
+            )
+            await response(scope, receive, send)
+            return
         if path in self.exempt_paths:
             await self.app(scope, receive, send)
             return
@@ -484,7 +552,7 @@ class BearerAuthMiddleware:
             except TokenExpiredError as exc:
                 clean_msg = mask_sensitive(str(exc))
                 response = JSONResponse(
-                    {"detail": f"Invalid or expired token: {clean_msg}"},
+                    {"detail": f"Invalid or expired token: {clean_msg}.{TOKEN_HELP}"},
                     status_code=401,
                 )
                 await response(scope, receive, send)

@@ -119,7 +119,8 @@ class TestMCPServer(unittest.TestCase):
 
     # 2. Tool listing includes all 11 tools with correct schemas
     def test_tool_listing_all_11_tools(self):
-        server = create_server()
+        # A writable in-process context is offered all eleven tools; a read-only one is offered only the six reads.
+        server = create_server(default_context=self.write_context)
         req_ctx = MagicMock()
         handler = server.get_request_handler("tools/list").handler
         tools_result = anyio.run(handler, req_ctx, None)
@@ -127,6 +128,9 @@ class TestMCPServer(unittest.TestCase):
 
         self.assertEqual(tool_names, ALL_TOOLS)
         self.assertEqual(len(tool_names), 11)
+
+        read_only = anyio.run(create_server().get_request_handler("tools/list").handler, req_ctx, None)
+        self.assertEqual({t.name for t in read_only.tools}, READ_TOOLS)
 
         for t in tools_result.tools:
             self.assertIn(t.name, TOOL_INPUT_SCHEMAS)
@@ -542,7 +546,7 @@ class TestMCPServer(unittest.TestCase):
                 async with ClientSession(client_receive, client_to_server_send) as session:
                     await session.initialize()
                     tools = await session.list_tools()
-                    self.assertEqual(len(tools.tools), 11)
+                    self.assertEqual(len(tools.tools), 6)  # read-only connection: the five write tools are not offered
 
                     # Call get_list tool over session
                     with patch.object(
