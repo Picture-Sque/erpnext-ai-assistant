@@ -35,6 +35,20 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import Receive, Scope, Send
 
 from mcp_erpnext import audit, crud
+from mcp_erpnext.oauth import (
+    FailureLimiter,
+    OAuthConfig,
+    OAuthTokenVerifier,
+    VerifyResult,
+    classify_token,
+    protected_resource_metadata,
+    protected_resource_metadata_url,
+    public_base_url,
+    request_context_from_access_token,
+    resolve_oauth,
+    resource_url,
+    www_authenticate,
+)
 from mcp_erpnext import reports
 from mcp_erpnext.client import Credentials, ERPNextClient, is_strict_identity
 from mcp_erpnext.errors import ERPNextConfigError, ERPNextError
@@ -462,6 +476,9 @@ def create_server(
         await asyncio.to_thread(
             audit.log_call, tool_name, arguments, result, ctx, _client_name(server_ctx), (time.perf_counter() - started) * 1000.0
         )
+        auth_info = audit.current_auth_info.get()
+        if auth_info and callable(auth_info.get("evict")) and result.get("status") == "permission_denied":
+            auth_info["evict"]()  # ERPNext refused: the token may have been revoked, so do not trust the cache
         is_error = result.get("status") in ERROR_STATUSES
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=json.dumps(result, indent=2))],
@@ -490,11 +507,20 @@ class BearerAuthMiddleware:
         jwt_secret: Optional[str] = None,
         default_read_only: bool = True,
         exempt_paths: Optional[Iterable[str]] = None,
+        oauth_config: Optional[OAuthConfig] = None,
+        verifier: Optional[OAuthTokenVerifier] = None,
+        limiter: Optional[FailureLimiter] = None,
     ):
         self.app = app
         self.jwt_secret = resolve_jwt_secret(jwt_secret)
         self.default_read_only = default_read_only
         self.exempt_paths = set(exempt_paths or ("/health",))
+        # `oauth_config` is the resolved configuration (see oauth.resolve_oauth), or None when OAuth is off. With it,
+        # Frappe OAuth access tokens are accepted next to the Desk-minted ones, as MCP_AUTH_MODE allows.
+        self.oauth = oauth_config
+        self.verifier = verifier or (OAuthTokenVerifier(oauth_config) if oauth_config else None)
+        self.limiter = limiter or FailureLimiter(oauth_config.rate_limit if oauth_config else 20)
+        self._block_logged: Dict[str, float] = {}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -513,12 +539,20 @@ class BearerAuthMiddleware:
 
         path = scope.get("path", "")
         if path.startswith("/.well-known/"):
-            # This server does not use OAuth. A plain 404 tells a client to use the Bearer token it was given
-            # instead of starting a sign-in flow that can never finish.
-            response = JSONResponse(
-                {"detail": "OAuth is not used here. Send the access token as 'Authorization: Bearer <token>'."},
-                status_code=404,
+            if self.oauth is not None and path.rstrip("/") in (
+                "/.well-known/oauth-protected-resource",
+                "/.well-known/oauth-protected-resource/mcp",
+            ):
+                await self._serve_resource_metadata(scope, receive, send)
+                return
+            # Not served here. A plain 404 tells a client to use the Bearer token it was given instead of starting
+            # a sign-in flow that can never finish.
+            detail = (
+                "Not found."
+                if self.oauth is not None
+                else "OAuth is not used here. Send the access token as 'Authorization: Bearer <token>'."
             )
+            response = JSONResponse({"detail": detail}, status_code=404)
             await response(scope, receive, send)
             return
         if path in self.exempt_paths:
@@ -529,14 +563,25 @@ class BearerAuthMiddleware:
         auth_header = headers.get(b"authorization", b"").decode("utf-8")
 
         if not auth_header or not auth_header.startswith("Bearer "):
+            # With OAuth on, the challenge points the client at the resource metadata so it can start sign-in.
+            challenge_headers = (
+                {"WWW-Authenticate": www_authenticate(self._metadata_url(scope))} if self.oauth is not None else None
+            )
             response = JSONResponse(
                 {"detail": "Missing or invalid Authorization header"},
                 status_code=401,
+                headers=challenge_headers,
             )
             await response(scope, receive, send)
             return
 
         token = auth_header[7:].strip()
+        if self.oauth is not None:
+            kind = classify_token(token)
+            if kind == "oauth" or self.oauth.mode == "oauth":
+                await self._handle_oauth(scope, receive, send, token, kind)
+                return
+            # A Desk-minted token while the mode is `both`: continue on the unchanged legacy path below.
         secret = self.jwt_secret or resolve_jwt_secret()
 
         if not secret:
@@ -605,10 +650,102 @@ class BearerAuthMiddleware:
                 return
 
         token_ctx = current_request_context.set(ctx)
+        info_token = audit.current_auth_info.set({"method": "legacy", "client_id": None})
         try:
             await self.app(scope, receive, send)
         finally:
+            audit.current_auth_info.reset(info_token)
             current_request_context.reset(token_ctx)
+
+    # -- OAuth ------------------------------------------------------------------------------------------------------
+
+    def _metadata_url(self, scope: Scope) -> str:
+        base = public_base_url(scope, self.oauth)
+        return protected_resource_metadata_url(resource_url(base))
+
+    async def _serve_resource_metadata(self, scope: Scope, receive: Receive, send: Send) -> None:
+        base = public_base_url(scope, self.oauth)
+        response = JSONResponse(
+            protected_resource_metadata(resource_url(base), self.oauth),
+            headers={"Cache-Control": "public, max-age=300"},
+        )
+        await response(scope, receive, send)
+
+    async def _audit_auth(self, event: str, outcome: str, **kwargs: Any) -> None:
+        await asyncio.to_thread(audit.log_auth_event, event, outcome, **kwargs)
+
+    async def _handle_oauth(self, scope: Scope, receive: Receive, send: Send, token: str, kind: str) -> None:
+        """
+        Authenticate a request whose bearer token is not a Desk JWT, or any token when the mode is `oauth`. A token the
+        mode does not accept gets exactly the answer an invalid OAuth token gets, so the two cannot be told apart.
+        """
+        remote = (scope.get("client") or ("",))[0] or "unknown"
+        metadata = self._metadata_url(scope)
+
+        def challenge(description: str) -> Dict[str, str]:
+            return {"WWW-Authenticate": www_authenticate(metadata, "invalid_token", description)}
+
+        if kind == "legacy":
+            result = VerifyResult(None, "token_type_not_accepted")
+        else:
+            if self.limiter.blocked(remote):
+                if self._should_log_block(remote):
+                    await self._audit_auth("rate_limited", "denied", method="oauth", reason="too_many_failures", remote=remote)
+                response = JSONResponse(
+                    {"detail": "Too many failed attempts. Try again in a minute."},
+                    status_code=429,
+                    headers={"Retry-After": "60"},
+                )
+                await response(scope, receive, send)
+                return
+            result = await self.verifier.verify(token)
+
+        if result.access_token is None:
+            if result.upstream_unavailable:
+                await self._audit_auth("token_rejected", "failed", method="oauth", reason=result.reason, remote=remote)
+                response = JSONResponse(
+                    {"detail": "The authorization server is unavailable. Try again shortly."},
+                    status_code=503,
+                    headers={"Retry-After": "5"},
+                )
+                await response(scope, receive, send)
+                return
+            count = self.limiter.record(remote)
+            if count <= self.limiter.limit:  # bounded: a flood of bad tokens cannot flood the audit log
+                await self._audit_auth("token_rejected", "denied", method="oauth", reason=result.reason, remote=remote)
+            response = JSONResponse(
+                {"detail": "The access token is invalid or has expired."},
+                status_code=401,
+                headers=challenge("The access token is invalid or has expired"),
+            )
+            await response(scope, receive, send)
+            return
+
+        access = result.access_token
+        ctx = request_context_from_access_token(access)
+        if not result.from_cache:
+            await self._audit_auth(
+                "token_validated", "success", user_id=ctx.user_id, client_id=access.client_id, method="oauth",
+                remote=remote, request_id=ctx.request_id,
+            )
+        ctx_token = current_request_context.set(ctx)
+        info_token = audit.current_auth_info.set(
+            {"method": "oauth", "client_id": access.client_id, "evict": lambda: self.verifier.evict(token)}
+        )
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            audit.current_auth_info.reset(info_token)
+            current_request_context.reset(ctx_token)
+
+    def _should_log_block(self, remote: str) -> bool:
+        """Log a rate-limit block once per minute per address."""
+        now = time.monotonic()
+        last = self._block_logged.get(remote, 0.0)
+        if now - last < 60.0:
+            return False
+        self._block_logged[remote] = now
+        return True
 
 
 def create_http_app(
@@ -618,6 +755,8 @@ def create_http_app(
     default_read_only: bool = True,
     client: Optional[ERPNextClient] = None,
     allowed_hosts: Optional[Iterable[str]] = None,
+    oauth_config: Optional[OAuthConfig] = None,
+    verifier: Optional[OAuthTokenVerifier] = None,
 ) -> Starlette:
     """
     Create a Starlette ASGI application with Streamable HTTP transport and Bearer Auth.
@@ -647,11 +786,16 @@ def create_http_app(
         return JSONResponse({"status": "healthy", "service": "erpnext-mcp-server"})
 
     app.add_route("/health", health_endpoint, methods=["GET"])
+    # OAuth is on when MCP_AUTH_MODE is oauth or both and the settings allow it (see mcp_erpnext/oauth.py). In both
+    # mode a configuration that cannot run OAuth leaves the Desk-token path working; in oauth mode it is an error.
+    resolved_oauth = resolve_oauth(oauth_config if oauth_config is not None else OAuthConfig.from_env())
     app.add_middleware(
         BearerAuthMiddleware,
         jwt_secret=resolved_secret,
         default_read_only=default_read_only,
         exempt_paths={"/health"},
+        oauth_config=resolved_oauth,
+        verifier=verifier if resolved_oauth is not None else None,
     )
     return app
 
@@ -816,6 +960,12 @@ def main() -> None:
     except ProtectedResourceError as exc:
         logger.error("%s", exc)
         sys.exit(1)
+    if args.transport != "stdio":
+        try:
+            resolve_oauth(OAuthConfig.from_env())  # in oauth mode a configuration that cannot run OAuth stops here
+        except ERPNextConfigError as exc:
+            logger.error("%s", exc)
+            sys.exit(1)
 
     # Determine read_only flag
     if args.read_only is not None:

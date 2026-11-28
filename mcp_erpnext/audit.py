@@ -16,6 +16,7 @@ Argument values are masked for credentials and shortened; returned data is never
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -29,6 +30,10 @@ logger = logging.getLogger("mcp_erpnext.audit")
 
 _PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_AUDIT_DB_PATH = os.path.join(_PACKAGE_ROOT, "agent", "audit_log.db")
+
+# How the current request was authenticated: {"method": "oauth" | "legacy", "client_id": str | None, ...}. Set by the HTTP
+# middleware for the duration of a request; audit rows record the method and client id (never a token).
+current_auth_info: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = contextvars.ContextVar("current_auth_info", default=None)
 
 MAX_ARGS_CHARS = 500
 MAX_ERROR_CHARS = 200
@@ -147,6 +152,54 @@ def _identity(ctx: Any) -> str:
     return "user-session"
 
 
+def log_auth_event(
+    event: str,
+    outcome: str,
+    user_id: Optional[str] = None,
+    client_id: Optional[str] = None,
+    method: Optional[str] = None,
+    reason: Optional[str] = None,
+    remote: Optional[str] = None,
+    request_id: Optional[str] = None,
+) -> None:
+    """
+    Record an authentication event: a token validated, rejected (with the reason), or found revoked. The operation is
+    "mcp:auth". Nothing secret is stored: no token, no code, no header. Never raises.
+    """
+    try:
+        details = {
+            "event": str(event)[:40],
+            "auth_method": method,
+            "client_id": _short(str(client_id), 120) if client_id else None,
+            "reason": _short(mask(reason), 120) if reason else None,
+            "remote": _short(str(remote), 64) if remote else None,
+        }
+        row = (
+            datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+            str(user_id or "unknown"),
+            "mcp:auth",
+            "-",
+            "-",
+            str(outcome)[:20],
+            None if outcome == "success" else (reason or "rejected")[:60],
+            json.dumps(details, ensure_ascii=False, default=str),
+            request_id or uuid.uuid4().hex,
+        )
+        conn = _connect()
+        try:
+            _ensure_table(conn)
+            conn.execute(
+                "INSERT INTO audit_log (timestamp, user_id, operation, doctype, target_name, outcome, "
+                "failure_classification, details, request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                row,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.error("Failed to write MCP auth audit row (%s): %s", event, exc)
+
+
 def log_call(
     tool_name: Any,
     arguments: Any,
@@ -173,6 +226,8 @@ def log_call(
             "client": _short(str(client_name), 80) if client_name else None,
             "identity": _identity(ctx),
             "user_session": _identity(ctx) == "user-session",
+            "auth_method": (current_auth_info.get() or {}).get("method"),
+            "client_id": (current_auth_info.get() or {}).get("client_id"),
             "read_only": bool(getattr(ctx, "read_only", True)),
         }
         error = result.get("error")
