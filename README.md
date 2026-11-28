@@ -53,7 +53,7 @@ The tool layer (`mcp_erpnext/`) is shared. The chat agent calls it directly (`TO
 
 ```mermaid
 flowchart LR
-    X[Claude, Gemini, other MCP clients] -->|HTTP + Bearer token, or STDIO| M[MCP server - mcp_erpnext/server.py]
+    X[Claude, Gemini, other MCP clients] -->|OAuth or Desk bearer token over HTTP, or STDIO| M[MCP server - mcp_erpnext/server.py]
     M --> P[Schema check and policy: read-only, doctype whitelist, roles]
     P --> T[mcp_erpnext tool layer]
     T --> G[Protected-resource guard] --> E[ERPNext]
@@ -102,6 +102,8 @@ Several layers apply to every write, so no single check carries the whole load.
 8. **Limits and a kill switch:** bulk actions are capped (`WRITE_BULK_MAX`, default 25) and `ERPNEXT_WRITES_DISABLED=true` stops every write at once.
 
 **Protected ERPNext logic.** `mcp_erpnext/protected.py` is enforced in the ERPNext client, so every request from the chat agent, the direct tools, the `/api/tools` endpoints and the MCP server passes through it. Requests for Server Script, Client Script, Custom Field, Property Setter, DocType, Workflow, Report, Print Format, Notification, Webhook, Role, permission records, System Settings and similar doctypes are refused for every verb, reads included. Only `/api/resource/<doctype>` and a short list of approved methods are allowed; generic methods such as `frappe.client.set_value` are refused. The services refuse to start if the doctype whitelist or the write registry names a protected doctype. To add a new ERPNext method, it must be named in the write registry or in `FIXED_ALLOWED_METHODS`.
+
+**OAuth guard (Frappe side).** The `ai_assistant` app adds a `before_request` guard and two document events to ERPNext (`ai_assistant/ai_assistant/oauth_guard.py`, registered in `ai_assistant/hooks.py`; the app must be listed in `sites/apps.txt` for them to load). They require PKCE (S256), allow only the authorization code flow with loopback or allow-listed redirect URIs and only the `authorization_code` and `refresh_token` grants, rotate refresh tokens, keep Frappe's open client registration off, make any token carrying the `mcp.read` scope read-only at ERPNext itself, and tidy an OAuth Client's scopes and redirect URIs when it is saved. Frappe and ERPNext source are not modified. Site settings (in `site_config.json`, all optional): `mcp_oauth_extra_redirect_uris` (exact-match list, for example `https://claude.ai/api/mcp/auth_callback`), `mcp_oauth_allow_dcr` (default off) and `mcp_oauth_refresh_max_age_days` (default 30, `0` for no limit).
 
 **Run the agent as a low-privilege ERPNext user**, not Administrator. Give it only the roles it needs (the Sales, Purchase, Stock, Accounts and Item roles) and never System Manager or Script Manager, so ERPNext itself also refuses script access if the code-level block ever failed. Also recommended for the ERPNext administrator: keep System Manager and Script Manager to a few named people, turn Server Scripts off in the site configuration if none are used, keep developer mode off in production, and alert on changes to scripts.
 
@@ -193,13 +195,15 @@ erpnext-ai-assistant/
 │   ├── protected.py               # Hard block on scripts, settings and unapproved methods
 │   ├── permissions.py             # ERPNext permission check before a write
 │   ├── policy.py, schemas.py      # Tool policy and input schemas
-│   ├── audit.py                   # Audit trail for MCP calls
+│   ├── audit.py                   # Audit trail for MCP calls and sign-in events
+│   ├── oauth.py                   # OAuth resource-server support: token checks, metadata, rate limit
 │   ├── auth.py, client.py         # Request context, tokens, ERPNext HTTP client
 │   ├── reports.py, aggregation.py, defaults.py, errors.py
 ├── skills/                        # 43 skill specs (SKILL.md) and NOTICE.md
 ├── frontend/                      # React + TypeScript + Vite widget
-├── ai_assistant/                  # Frappe app (hooks, built asset, token API)
-├── tests/                         # Tests for mcp_erpnext and the MCP server
+├── ai_assistant/                  # Frappe app (hooks, built asset, token API, OAuth guard in ai_assistant/ai_assistant/oauth_guard.py)
+├── scripts/mcp_oauth_e2e.py       # End-to-end check of the OAuth sign-in against a running ERPNext and MCP server
+├── tests/                         # Tests for mcp_erpnext, the MCP server, OAuth and the guard
 ├── agent/tests/                   # Tests for the agent, skills and workflow
 ├── docs/                          # Plans and handover notes (see Documentation)
 ├── sync_frontend_to_docker.ps1    # Local helper: build the widget and copy it into a Frappe Docker setup
@@ -341,7 +345,7 @@ export PYTHONPATH=agent:. ALLOW_DEV_MOCK_AUTH=false ERPNEXT_STRICT_IDENTITY=fals
 pytest tests agent/tests
 ```
 
-On Windows use `;` in `PYTHONPATH` (`agent;.`) and set the variables with `$env:NAME = "value"`. Last run (27 Nov 2026): `tests` 1280 passed and 1 failed, `agent/tests` 873 passed. The one failure is `test_static_scan_for_hardcoded_literals`, a code-style check that was already failing before the write-access work. Tests never write to the real audit database. Live checks against a running ERPNext were run by hand on throwaway records and are recorded in `docs/WRITE_ACCESS_PLAN.md`; a submitted stock or accounts document cannot be deleted afterwards, so repeat them only with that in mind.
+On Windows use `;` in `PYTHONPATH` (`agent;.`) and set the variables with `$env:NAME = "value"`. Last run (28 Nov 2026): `tests` 1457 passed and 1 failed, `agent/tests` 873 passed. The one failure is `test_static_scan_for_hardcoded_literals`, a code-style check that was already failing before the write-access work. Tests never write to the real audit database. The OAuth sign-in has its own end-to-end check, `scripts/mcp_oauth_e2e.py` (see the MCP section), which needs a running ERPNext and MCP server and one OAuth Client. Live checks against a running ERPNext were run by hand on throwaway records and are recorded in `docs/WRITE_ACCESS_PLAN.md`; a submitted stock or accounts document cannot be deleted afterwards, so repeat them only with that in mind.
 
 Still to be done by a person before release: the two-user chat test (a user who holds the role and one who does not) described in section 7 of the write-access plan, and a session with a real external agent as a restricted user.
 
@@ -351,6 +355,7 @@ Still to be done by a person before release: the two-user chat test (a user who 
 
 * [`docs/WRITE_ACCESS_PLAN.md`](docs/WRITE_ACCESS_PLAN.md): the write-access design, every phase, live test results, risks and open decisions
 * [`docs/MCP_EXTERNAL_CLIENTS.md`](docs/MCP_EXTERNAL_CLIENTS.md): connecting Claude and other agents, the audit trail, and gaps versus the chat assistant
+* [`docs/MCP_OAUTH_DESIGN.md`](docs/MCP_OAUTH_DESIGN.md): the OAuth design (every URL and who calls it, Stage 2 public HTTPS), what was built, and what the live run found
 * [`docs/MCP_MIGRATION_PLAN.md`](docs/MCP_MIGRATION_PLAN.md): how the tool layer and MCP server were built
 * [`docs/MEMBER5_HANDOVER.md`](docs/MEMBER5_HANDOVER.md): authentication and per-user identity
 * [`docs/PART3_CREDENTIAL_DESIGN_MEMO.md`](docs/PART3_CREDENTIAL_DESIGN_MEMO.md): credential design notes
@@ -363,10 +368,10 @@ Still to be done by a person before release: the two-user chat test (a user who 
 2. **No delete via chat.** There is deliberately no delete skill, and Delivery Notes, Purchase Receipts and invoices cannot be cancelled from chat.
 3. **External agents are read-only.** Writes through MCP are off by design. Opening them needs a server-side prepare and confirm step, an audit entry per call and a security review.
 4. **OAuth works for Claude Code on localhost.** It needs a pre-registered OAuth Client, a fixed callback port, and ERPNext reached with its real host and port. Claude Desktop and the claude.ai connector need the public HTTPS setup, which is designed but not built.
-5. **Roles in a token are fixed when it is minted.** A role removed in ERPNext still applies until the token or session is refreshed.
+5. **Desk-minted tokens fix the roles when they are minted.** A role removed in ERPNext still applies until the token or session is refreshed. OAuth tokens read the roles from ERPNext each time a token is validated, so a change shows up within 30 seconds. The Desk token is also not limited to reads at ERPNext itself; set `MCP_AUTH_MODE=oauth` once your team has moved to OAuth.
 6. **Limited reference resolution.** "That customer" and the last created document are resolved, but references such as "that sales order" are not reliable across arbitrary later requests.
 7. **Drawer UI only.** The chat renders as a sliding drawer inside Frappe Desk, not as a full page.
-8. **Not verified live:** orders that are partly delivered, received or billed, conversion by a restricted user, and items that need batch or serial numbers.
+8. **Not verified live:** orders that are partly delivered, received or billed, conversion by a restricted user, items that need batch or serial numbers, and an OAuth sign-in by a non-Administrator person in a browser.
 9. **Audit logs have no retention or tamper protection.**
 
 ---
