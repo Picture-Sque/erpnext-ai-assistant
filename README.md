@@ -15,7 +15,7 @@ The assistant turns natural-language requests into verified ERPNext REST API ope
 * **Role-based write access.** Every write goes through one registry (`mcp_erpnext/write_registry.py`) that lists, for each document type and action, which roles may do it and which fields may be touched. Anything not in the registry is refused. ERPNext's own permission check runs as the signed-in user as well.
 * **Safety pipeline.** A LangGraph state machine handles intent classification, slot collection, validation, entity resolution, RBAC, precondition checks, a Yes/No confirmation gate (for the actions that need one), execution, and result verification.
 * **Hard block on ERPNext logic.** The assistant can never read or change Server Scripts, Client Scripts, custom fields, workflows, permissions or settings, and can only call a fixed list of server methods. There is no setting that turns this off. See [Security model](#security-model).
-* **MCP server for other agents.** Six read tools over STDIO or HTTP, read-only by design, with per-user ERPNext sessions and its own audit trail. See [MCP server](#mcp-server-and-other-chat-agents).
+* **MCP server for other agents.** Six read tools over STDIO or HTTP, read-only by design, signed in with OAuth through ERPNext (or a Desk token), per-user ERPNext permissions, and its own audit trail. See [MCP server](#mcp-server-and-other-chat-agents).
 * **Audit log.** Writes made by the assistant and every call made to the MCP server are recorded in SQLite (`audit_log.db`) with the user and a request id.
 * **Session state and chat history.** Messages and slot state are saved in SQLite (`chat_history.db`). The widget has a history sidebar with new chat, rename and delete.
 * **Embedded Frappe Desk UI.** A React + TypeScript widget bundled as a Desk asset (`assistant.bundle.js`) and shown as a drawer inside ERPNext.
@@ -119,15 +119,42 @@ Start the server over HTTP (load `agent/.env` first so `JWT_SECRET` and `CREDENT
 python -m mcp_erpnext.server --transport http --host 127.0.0.1 --port 8010
 ```
 
-Then give the client a token minted by ERPNext for the signed-in user. Sign in to Desk and open `/api/method/ai_assistant.ai_assistant.api.get_readonly_auth_token`, copy the `token`, and for Claude Code run:
+### Signing in with OAuth (recommended)
+
+Claude Code signs in through ERPNext in the browser: no token is copied by hand, access tokens refresh by themselves, and an administrator can revoke access from Desk. ERPNext's own OAuth provider is the authorization server; the MCP server is the protected resource. Every request runs as the signed-in ERPNext user with their own roles and permissions.
+
+**One-time setup by an ERPNext administrator**
+
+1. In Desk, create an **OAuth Client**: App Name `MCP (Claude Code)`, Scopes `mcp.read`, Grant Type `Authorization Code`, Response Type `Code`, Token Endpoint Auth Method `None`, and a Redirect URI such as `http://localhost:8765/callback` (several URIs are separated by a space). Save and copy the **Client ID**. Frappe matches redirect URIs exactly and has no loopback port wildcard, so the callback port is fixed. The app's guard tidies the scopes and redirect URIs when the client is saved (Frappe fails every token if the scopes field ends in a newline).
+2. Set these on the MCP server (see `agent/.env.example`): `MCP_OAUTH_ALLOWED_CLIENT_IDS=<client id>`, `ERPNEXT_PUBLIC_BASE_URL=<the ERPNext address a browser uses>`, and for local development on plain http `MCP_ALLOW_INSECURE_DEV=1`. `MCP_AUTH_MODE` is `both` by default (OAuth and the older Desk token), `oauth` accepts only OAuth, `legacy` only the Desk token.
+3. Make sure the `ai_assistant` app is installed on the bench and registered in `sites/apps.txt`, so its guard hooks load (`ai_assistant/hooks.py`, `ai_assistant/ai_assistant/oauth_guard.py`). The guard requires PKCE (S256), allows only the authorization code flow and loopback redirects, rotates refresh tokens, keeps open client registration off, and makes any token that carries `mcp.read` read-only at ERPNext itself.
+4. ERPNext must see the browser's real host and port. If it runs behind nginx, pass `proxy_set_header Host $http_host;` (not `$host`, which drops the port). Without it Frappe advertises the wrong URLs and the post-login redirect goes to the wrong port.
+
+**Each developer**
+
+```bash
+claude mcp add --transport http erpnext http://localhost:8010/mcp --client-id <client id> --callback-port 8765
+```
+
+Then start `claude`, run `/mcp`, choose `erpnext` and authenticate: the browser opens ERPNext, you sign in and approve, and Claude Code is connected. Frappe's dynamic client registration is not used (it refuses `http://localhost` redirects and is off by default), so `--client-id` and `--callback-port` are required.
+
+**Revoking access.** In Desk open the **OAuth Bearer Token** list and set the token's status to `Revoked` (or delete it). ERPNext refuses a revoked token on the next call; the MCP server keeps a validated token for at most 30 seconds and drops it as soon as ERPNext refuses it. Access tokens last one hour; refresh tokens work once and expire after 30 days (`mcp_oauth_refresh_max_age_days` in the site configuration).
+
+**Check it end to end:** `OAUTH_CLIENT_ID=<client id> python scripts/mcp_oauth_e2e.py` runs discovery, sign-in with PKCE, a tool call, refresh, revoke and the guard checks against a running ERPNext and MCP server (the browser step is stood in for by an API key, so use a low-privilege user).
+
+**Public HTTPS later (Claude Desktop, claude.ai).** Not built yet; design in [`docs/MCP_OAUTH_DESIGN.md`](docs/MCP_OAUTH_DESIGN.md). Checklist: serve the MCP server and ERPNext on public https hosts, set `MCP_PUBLIC_BASE_URL` and `ERPNEXT_PUBLIC_BASE_URL`, set `MCP_TRUST_PROXY=1` only behind a proxy you control and keep Frappe's `host_name` correct, register an OAuth Client whose redirect URI is `https://claude.ai/api/mcp/auth_callback` and list it in the site configuration key `mcp_oauth_extra_redirect_uris`, allow the token endpoint's origin through Frappe's OAuth Settings if a browser client needs CORS, and keep dynamic client registration off.
+
+### Signing in with a Desk token (older route)
+
+Sign in to Desk, open `/api/method/ai_assistant.ai_assistant.api.get_readonly_auth_token`, copy the `token`, and run:
 
 ```bash
 claude mcp add --transport http erpnext http://127.0.0.1:8010/mcp --header "Authorization: Bearer <token>"
 ```
 
-Reads then run with that person's own ERPNext permissions. The token expires after 15 minutes by default (`READONLY_TOKEN_TTL_MINUTES`). Every call is recorded in `audit_log.db` with the operation `mcp:<tool>`.
+The token expires after 15 minutes by default (`READONLY_TOKEN_TTL_MINUTES`) and must be replaced by hand. Every call, on either route, is recorded in `audit_log.db` with the operation `mcp:<tool>`, the auth method (`oauth` or `legacy`) and the OAuth client id; sign-ins, rejections and rate limiting are recorded as `mcp:auth`. No token is ever written to a log or the audit table.
 
-Limits: Claude Desktop and the claude.ai connector expect OAuth, which this server does not provide, so they cannot use the HTTP route. STDIO mode (`--transport stdio`) uses the shared service key and self-declared roles, so use it for local development only. Connection steps, what was fixed to stop agents looping, and what the chat assistant has that MCP does not are in [`docs/MCP_EXTERNAL_CLIENTS.md`](docs/MCP_EXTERNAL_CLIENTS.md).
+Limits: Claude Desktop and the claude.ai connector need the public HTTPS setup above. STDIO mode (`--transport stdio`) uses the shared service key and self-declared roles, so use it for local development only. Connection steps, what was fixed to stop agents looping, and what the chat assistant has that MCP does not are in [`docs/MCP_EXTERNAL_CLIENTS.md`](docs/MCP_EXTERNAL_CLIENTS.md).
 
 ---
 
@@ -240,6 +267,15 @@ All settings:
 | `MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT` | MCP server transport and address | `stdio`, `127.0.0.1`, `8000` |
 | `MCP_READ_ONLY`, `MCP_USER_ID`, `MCP_USER_ROLES` | Default context for STDIO mode (development only) | read-only, `anonymous`, none |
 | `MCP_ALLOWED_HOSTS` | Extra Host headers the MCP HTTP server accepts | localhost only |
+| `MCP_AUTH_MODE` | `oauth`, `legacy` or `both`: which bearer tokens the MCP HTTP server accepts | `both` |
+| `MCP_OAUTH_ALLOWED_CLIENT_IDS` | OAuth Client id(s) created for MCP; tokens from any other client are refused. OAuth stays off while it is empty | empty |
+| `ERPNEXT_PUBLIC_BASE_URL` | The ERPNext address a browser uses; advertised as the authorization server | `ERPNEXT_BASE_URL` |
+| `MCP_PUBLIC_BASE_URL` | This MCP server's public address (resource URL in the metadata) | built from the request |
+| `MCP_TRUST_PROXY` | Honour `X-Forwarded-Proto` and `X-Forwarded-Host` when building the public address | off |
+| `MCP_ALLOW_INSECURE_DEV` | Allow OAuth over plain http on loopback addresses only; never for other hosts | off |
+| `MCP_OAUTH_SCOPE` | The single scope required | `mcp.read` |
+| `MCP_OAUTH_CACHE_SECONDS` | How long a validated token is remembered (never more than 30, never past its expiry) | `30` |
+| `MCP_OAUTH_RATE_LIMIT` | Failed token checks per client address per minute before answering 429 | `20` |
 | `MCP_SERVER_COMMAND`, `MCP_TIMEOUT` | How the agent starts and waits for its own MCP server when `TOOL_BACKEND=mcp` | current Python, `30` seconds |
 | `GROQ_MODEL`, `GROQ_API_KEY` | LLM provider settings | `openai/gpt-oss-120b` |
 
@@ -326,7 +362,7 @@ Still to be done by a person before release: the two-user chat test (a user who 
 1. **Compound requests.** A message with several requests runs as a chain of at most four steps (`MAX_CHAIN_STEPS` in `graph.py`); anything beyond that is not run.
 2. **No delete via chat.** There is deliberately no delete skill, and Delivery Notes, Purchase Receipts and invoices cannot be cancelled from chat.
 3. **External agents are read-only.** Writes through MCP are off by design. Opening them needs a server-side prepare and confirm step, an audit entry per call and a security review.
-4. **External access needs a token from Desk**, valid for 15 minutes by default. Claude Desktop and the claude.ai connector cannot connect because the server has no OAuth. Failed sign-ins are not written to the audit log.
+4. **OAuth works for Claude Code on localhost.** It needs a pre-registered OAuth Client, a fixed callback port, and ERPNext reached with its real host and port. Claude Desktop and the claude.ai connector need the public HTTPS setup, which is designed but not built.
 5. **Roles in a token are fixed when it is minted.** A role removed in ERPNext still applies until the token or session is refreshed.
 6. **Limited reference resolution.** "That customer" and the last created document are resolved, but references such as "that sales order" are not reliable across arbitrary later requests.
 7. **Drawer UI only.** The chat renders as a sliding drawer inside Frappe Desk, not as a full page.
@@ -340,7 +376,7 @@ Still to be done by a person before release: the two-user chat test (a user who 
 * **Full-page chat mode** that expands the widget to the whole page.
 * **Server-side confirmation for MCP writes**, if the business wants external agents to write: a prepare tool that returns what would change and a one-time confirmation id, and an execute tool that runs only with that id.
 * **Guide for external models**: skill descriptions and example questions as an MCP resource, and a tool that lists the available reports.
-* **OAuth for the MCP server** so Claude Desktop and similar clients can connect.
+* **Public HTTPS for the MCP server and ERPNext** so Claude Desktop and claude.ai can use the OAuth sign-in (the design is in `docs/MCP_OAUTH_DESIGN.md`).
 * **Stronger conversation memory** so follow-ups like "that sales order" resolve to the right document.
 * **Approval rules** for stock and accounting documents once finance and compliance have decided them.
 
