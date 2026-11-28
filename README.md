@@ -130,13 +130,26 @@ Claude Code signs in through ERPNext in the browser: no token is copied by hand,
 3. Make sure the `ai_assistant` app is installed on the bench and registered in `sites/apps.txt`, so its guard hooks load (`ai_assistant/hooks.py`, `ai_assistant/ai_assistant/oauth_guard.py`). The guard requires PKCE (S256), allows only the authorization code flow and loopback redirects, rotates refresh tokens, keeps open client registration off, and makes any token that carries `mcp.read` read-only at ERPNext itself.
 4. ERPNext must see the browser's real host and port. If it runs behind nginx, pass `proxy_set_header Host $http_host;` (not `$host`, which drops the port). Without it Frappe advertises the wrong URLs and the post-login redirect goes to the wrong port.
 
-**Each developer**
+**Connecting External Agents**
 
-```bash
-claude mcp add --transport http erpnext http://localhost:8010/mcp --client-id <client id> --callback-port 8765
-```
+* **Claude Code**:
+  ```bash
+  claude mcp add --transport http erpnext http://localhost:8010/mcp --client-id <client id> --callback-port 8765
+  ```
+  Then start `claude`, run `/mcp`, choose `erpnext` and authenticate: the browser opens ERPNext, you sign in and approve, and Claude Code is connected. Frappe's dynamic client registration is not used (it refuses `http://localhost` redirects and is off by default), so `--client-id` and `--callback-port` are required.
 
-Then start `claude`, run `/mcp`, choose `erpnext` and authenticate: the browser opens ERPNext, you sign in and approve, and Claude Code is connected. Frappe's dynamic client registration is not used (it refuses `http://localhost` redirects and is off by default), so `--client-id` and `--callback-port` are required.
+* **Antigravity CLI (`agy`) / Antigravity IDE**:
+  Add the server to `~/.gemini/config/mcp_config.json`:
+  ```json
+  {
+    "mcpServers": {
+      "erpnext": {
+        "url": "http://127.0.0.1:8010/mcp"
+      }
+    }
+  }
+  ```
+  Launch `agy` and start asking natural-language questions about ERPNext (e.g. *"How many Sales Orders are there in ERPNext?"*).
 
 **Revoking access.** In Desk open the **OAuth Bearer Token** list and set the token's status to `Revoked` (or delete it). ERPNext refuses a revoked token on the next call; the MCP server keeps a validated token for at most 30 seconds and drops it as soon as ERPNext refuses it. Access tokens last one hour; refresh tokens work once and expire after 30 days (`mcp_oauth_refresh_max_age_days` in the site configuration).
 
@@ -342,6 +355,45 @@ pytest tests agent/tests
 ```
 
 On Windows use `;` in `PYTHONPATH` (`agent;.`) and set the variables with `$env:NAME = "value"`. Last run (27 Nov 2026): `tests` 1280 passed and 1 failed, `agent/tests` 873 passed. The one failure is `test_static_scan_for_hardcoded_literals`, a code-style check that was already failing before the write-access work. Tests never write to the real audit database. Live checks against a running ERPNext were run by hand on throwaway records and are recorded in `docs/WRITE_ACCESS_PLAN.md`; a submitted stock or accounts document cannot be deleted afterwards, so repeat them only with that in mind.
+
+### Testing OAuth 2.1 End-to-End (24 Checks)
+
+To verify the full OAuth 2.1 flow (discovery, PKCE validation, consent, token exchange, MCP tool execution, refresh rotation, and revocation):
+
+1. **Pre-requisite:** Create an **OAuth Client** in Desk (`http://localhost:8080`) with:
+   * **App Name**: `MCP External Client`
+   * **Client Type**: `Public`
+   * **Redirect URIs**: `http://localhost:8765/callback http://127.0.0.1:8765/callback` *(separated by a single space, no trailing slash or newlines)*
+   * **Scopes**: `mcp.read`
+   * Copy the generated **Client ID**.
+
+2. **Ensure hooks are active in Docker:**
+   If running Frappe via Docker, verify `ai_assistant` is listed in `/home/frappe/frappe-bench/sites/apps.txt` so its `oauth_guard.py` hooks load:
+   ```bash
+   docker exec frappe_docker-backend-1 bash -c "grep -q ai_assistant /home/frappe/frappe-bench/sites/apps.txt || echo ai_assistant >> /home/frappe/frappe-bench/sites/apps.txt"
+   docker exec frappe_docker-backend-1 bench --site frontend clear-cache
+   ```
+
+3. **Terminal 1 — Start the MCP Server:**
+   ```powershell
+   # Windows PowerShell:
+   Get-Content agent\.env | ForEach-Object { if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') { [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2].Trim('"').Trim("'")) } }
+   $env:PYTHONPATH = "."
+   $env:MCP_AUTH_MODE = "both"
+   $env:MCP_ALLOW_INSECURE_DEV = "1"
+   python -m mcp_erpnext.server --transport http --host 127.0.0.1 --port 8010
+   ```
+
+4. **Terminal 2 — Run the Automated E2E Test:**
+   ```powershell
+   # Windows PowerShell:
+   $env:ERPNEXT_PUBLIC_BASE_URL = "http://localhost:8080"
+   $env:MCP_URL = "http://localhost:8010/mcp"
+   $env:OAUTH_CLIENT_ID = "<YOUR_CLIENT_ID>"
+   $env:OAUTH_REDIRECT_URI = "http://localhost:8765/callback"
+   python scripts/mcp_oauth_e2e.py
+   ```
+   *(Expect `24 passed, 0 failed` covering discovery, PKCE, consent, token exchange, tool execution as user, and revocation).*
 
 Still to be done by a person before release: the two-user chat test (a user who holds the role and one who does not) described in section 7 of the write-access plan, and a session with a real external agent as a restricted user.
 
