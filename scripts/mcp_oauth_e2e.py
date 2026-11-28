@@ -96,12 +96,23 @@ def main():
     prm = web.get(m.group(1)).json() if m else {}
     record("the resource metadata names this server, the authorization server and the scope",
            prm.get("resource") == MCP and prm.get("authorization_servers") and SCOPE in prm.get("scopes_supported", []), json.dumps(prm)[:160])
+    def fix_endpoint(url: str) -> str:
+        if not url:
+            return url
+        parsed = urllib.parse.urlparse(url)
+        erp_parsed = urllib.parse.urlparse(ERP)
+        if parsed.hostname in ("localhost", "127.0.0.1") and not parsed.port and erp_parsed.port:
+            return url.replace(f"{parsed.scheme}://{parsed.hostname}", ERP, 1)
+        return url
+
     issuer = (prm.get("authorization_servers") or [ERP])[0]
     meta = web.get(issuer + "/.well-known/oauth-authorization-server").json()
     record("the authorization server metadata is usable (issuer matches, S256, code flow)",
-           meta.get("issuer") == issuer and "S256" in meta.get("code_challenge_methods_supported", []) and meta.get("response_types_supported") == ["code"],
+           fix_endpoint(meta.get("issuer")) == issuer and "S256" in meta.get("code_challenge_methods_supported", []) and meta.get("response_types_supported") == ["code"],
            f"issuer={meta.get('issuer')}")
-    authorize_url, token_url, revoke_url = meta["authorization_endpoint"], meta["token_endpoint"], meta["revocation_endpoint"]
+    authorize_url = fix_endpoint(meta["authorization_endpoint"])
+    token_url = fix_endpoint(meta["token_endpoint"])
+    revoke_url = fix_endpoint(meta["revocation_endpoint"])
     approve_url = authorize_url.rsplit(".", 1)[0] + ".approve"
 
     # 2. guard: things that must be refused
@@ -115,12 +126,14 @@ def main():
 
     # 3. authorize and approve as the user, with PKCE
     resp = web.get(authorize_url, params=base_q, headers=user_headers)
-    record("authorize shows the consent step for the signed-in user", resp.status_code == 200, resp.status_code)
+    detail_msg = resp.text[:120].replace("\n", " ") if resp.status_code != 200 else str(resp.status_code)
+    record("authorize shows the consent step for the signed-in user", resp.status_code == 200, detail_msg)
     resp = web.get(approve_url, params=base_q, headers=user_headers)
     loc = resp.headers.get("location", "")
     query = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)
+    appr_detail = f"status={resp.status_code} text={resp.text[:80].replace(chr(10), ' ')}" if resp.status_code != 302 else loc[:80]
     record("approve redirects to the loopback callback with a code and the same state",
-           resp.status_code == 302 and loc.startswith(REDIRECT) and query.get("state") == ["s1"] and bool(query.get("code")), loc[:80])
+           resp.status_code == 302 and loc.startswith(REDIRECT) and query.get("state") == ["s1"] and bool(query.get("code")), appr_detail)
     code = (query.get("code") or [""])[0]
 
     # 4. token exchange
