@@ -16,6 +16,8 @@ Local test over STDIO (no token needed). The server reads ERPNext with the servi
 claude mcp add erpnext --env ERPNEXT_BASE_URL=http://localhost:8081 --env ERPNEXT_API_KEY=... --env ERPNEXT_API_SECRET=... --env MCP_USER_ID=me --env MCP_USER_ROLES="Sales User" --env PYTHONPATH=<repo root> -- <python> -m mcp_erpnext.server --transport stdio
 ```
 
+Per-user access over HTTP with OAuth sign-in (no token to copy) is described in the README section "Signing in with OAuth" and `docs/MCP_OAUTH_DESIGN.md`. The Desk-token route below still works while `MCP_AUTH_MODE` is `both` or `legacy`.
+
 Per-user access over HTTP, which is how it should be used beyond a laptop. Start the server with `JWT_SECRET` and `CREDENTIAL_ENC_KEY` set to the same values as the ERPNext site, then give the client a token minted by ERPNext for the signed-in user:
 
 1. Sign in to ERPNext Desk in a browser and open `/api/method/ai_assistant.ai_assistant.api.get_readonly_auth_token`. Copy the `token` value.

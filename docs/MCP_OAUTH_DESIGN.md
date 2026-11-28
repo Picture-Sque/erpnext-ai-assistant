@@ -1,6 +1,6 @@
 # OAuth 2.1 for the ERPNext MCP server: Phase 1 investigation and design
 
-Status: 28 Nov 2026. Draft for review. Branch `feat/mcp-oauth` (off `mcp-integration`). No code has been changed. Phase 2 starts only after approval.
+Status: 28 Nov 2026. Phase 1 (investigation and design) was approved; Phase 2 is implemented on branch `feat/mcp-oauth` (off `mcp-integration`) and checked end to end against the local ERPNext (section 10). Sections 1 to 9 are the design as approved; section 10 records what changed while building it.
 
 ## 1. Summary and recommendation
 
@@ -153,3 +153,23 @@ Creating the OAuth Client in Desk and giving the developer its client id; the ng
 4. **Scope restriction at ERPNext (option A)**, so `mcp.read` is enforced and a leaked token cannot write. Recommended; it is the same kind of guard as decision 3.
 5. **Client id allow-list instead of audience checking**, because Frappe tokens carry no resource.
 6. **Live testing needs your OK to write to ERPNext.** A real flow means one throwaway OAuth Client and a few tokens, which are deleted afterwards (they are not ledger documents). The DCR route would create extra clients; I will not use it.
+
+## 10. As built: differences from the design, and what the live run found
+
+Live result: `scripts/mcp_oauth_e2e.py` passes 24 of 24 against Frappe 16.24 and the MCP server on localhost: discovery from the 401 challenge, PKCE sign-in, token exchange, MCP tool calls as the signed-in user, read-only enforcement at ERPNext, refresh with rotation, revoke and refusal afterwards, and the guard refusals (implicit flow, no PKCE, outside redirect, password grant, open registration). Unit tests cover the verifier, the middleware, the mode matrix and the guard.
+
+Differences from the design:
+
+- **The SDK's authentication middleware is not used.** The server keeps its own `BearerAuthMiddleware`, now split by token type behind one classifier, and uses the SDK for the `AccessToken` model and the `TokenVerifier` shape. Switching the whole pipeline to the SDK's `auth=` option would have changed the 401 shape and the legacy messages that existing tests and clients rely on. The verifier can be moved there unchanged later.
+- **Protected-resource metadata is built per request** so the resource URL matches the host the client connected with (`localhost` versus `127.0.0.1`) unless `MCP_PUBLIC_BASE_URL` is set.
+- **Scope restriction at ERPNext applies to any token that carries `mcp.read`** (not only tokens whose scope is exactly that), which is the safer reading of option A.
+- **Dynamic client registration is blocked by the guard** unless a site setting allows it, in addition to being unusable for `http://localhost` redirects.
+
+Findings while building and testing:
+
+- **Redirect URIs in an OAuth Client are separated by a space**, not a newline. Two URIs on separate lines made Frappe answer "Mismatching redirect URI" for both.
+- **In this local Docker bench `ai_assistant` was installed on the site but missing from `sites/apps.txt`**, so none of its hooks loaded (including the widget's `app_include_js`). Registering it fixed that; a normal `bench install-app` does this itself.
+- **The local nginx passed `Host $host`**, which drops the port; `$http_host` fixes it. The running container's configuration was edited for the test (a backup is at `/etc/nginx/frappe.conf.before-host-fix` in the frontend container) and the change is lost if the container is recreated; the permanent fix belongs in the compose or entrypoint that renders the nginx template.
+- **A refreshed token's predecessor stays usable for up to 30 seconds** because of the validation cache (ERPNext itself refuses it at once, so any tool call fails immediately).
+- **Per-request identity is correct inside a shared MCP session**: two different valid tokens on one session id each ran as their own user.
+- **Not verified:** the exact callback path Claude Code uses with `--callback-port` (the OAuth Client's redirect URI must match it exactly; `/callback` is expected), and a real browser sign-in with a person who is not the API-key stand-in user.
