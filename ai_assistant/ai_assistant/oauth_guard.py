@@ -12,6 +12,9 @@ Frappe's provider is used as it is; nothing in Frappe or ERPNext is edited. Two 
     permissions. A token with that scope may only GET ``/api/resource/<doctype>`` for doctypes outside the protected
     list, and call a short list of read-only methods.
 
+``OAuth Client`` ``validate``
+  * Scopes and redirect URIs are stored with single spaces (see normalize_oauth_client).
+
 ``OAuth Bearer Token`` ``after_insert``
   * Refresh token rotation: when a token is issued by a refresh grant, the record that held the presented refresh
     token is revoked, so a refresh token can be used once.
@@ -243,6 +246,24 @@ def before_request():
     )
     if refusal is not None:
         _refuse(refusal)
+
+
+def normalize_whitespace(value: Optional[str]) -> str:
+    """One space between items, nothing at either end. Frappe splits these fields on a single space."""
+    return " ".join((value or "").split())
+
+
+def normalize_oauth_client(doc, method=None):
+    """
+    Hook (OAuth Client, validate). When Frappe checks an access token on an API call it splits the client's scopes
+    on one space, so a trailing newline (easy to type in Desk) or a double space makes every token of that client fail
+    with 401, although signing in worked. Redirect URIs are split the same way, so two URIs on separate lines never
+    match. Store both with single spaces and no trailing whitespace.
+    """
+    if getattr(doc, "scopes", None):
+        doc.scopes = normalize_whitespace(doc.scopes)
+    if getattr(doc, "redirect_uris", None):
+        doc.redirect_uris = normalize_whitespace(doc.redirect_uris)
 
 
 def revoke_previous_refresh_token(doc, method=None):

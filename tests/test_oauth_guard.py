@@ -173,3 +173,35 @@ class TestSettings:
         text = pathlib.Path(g.__file__).resolve().parents[1].joinpath("hooks.py").read_text(encoding="utf-8")
         assert "ai_assistant.ai_assistant.oauth_guard.before_request" in text
         assert "ai_assistant.ai_assistant.oauth_guard.revoke_previous_refresh_token" in text
+
+
+class TestClientNormalisation:
+    """A trailing newline in an OAuth Client's scopes made every token fail with 401 (seen live): Frappe splits on one space."""
+
+    def doc(self, **values):
+        from types import SimpleNamespace
+        return SimpleNamespace(**values)
+
+    @pytest.mark.parametrize("raw,clean", [
+        ("mcp.read\n", "mcp.read"), ("mcp.read", "mcp.read"), ("  mcp.read  ", "mcp.read"), ("mcp.read   openid", "mcp.read openid"),
+        ("mcp.read\nopenid\n", "mcp.read openid"), ("\tmcp.read\r\n", "mcp.read"),
+    ])
+    def test_scopes_are_stored_with_single_spaces_and_no_trailing_whitespace(self, raw, clean):
+        d = self.doc(scopes=raw, redirect_uris="http://localhost:8765/callback")
+        g.normalize_oauth_client(d)
+        assert d.scopes == clean
+
+    def test_redirect_uris_on_separate_lines_become_space_separated(self):
+        d = self.doc(scopes="mcp.read", redirect_uris="http://localhost:8765/callback\nhttp://127.0.0.1:8765/callback\n")
+        g.normalize_oauth_client(d)
+        assert d.redirect_uris == "http://localhost:8765/callback http://127.0.0.1:8765/callback"
+
+    def test_empty_or_missing_values_are_left_alone(self):
+        d = self.doc(scopes=None, redirect_uris="")
+        g.normalize_oauth_client(d)
+        assert d.scopes is None and d.redirect_uris == ""
+        g.normalize_oauth_client(self.doc())
+
+    def test_the_hook_is_registered(self):
+        text = pathlib.Path(g.__file__).resolve().parents[1].joinpath("hooks.py").read_text(encoding="utf-8")
+        assert "ai_assistant.ai_assistant.oauth_guard.normalize_oauth_client" in text

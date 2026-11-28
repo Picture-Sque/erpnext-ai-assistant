@@ -32,6 +32,9 @@ before_request = ["ai_assistant.ai_assistant.oauth_guard.before_request"]
 
 # One use per refresh token: issuing a token from a refresh grant revokes the record that held the old refresh token.
 doc_events = {
+	"OAuth Client": {
+		"validate": "ai_assistant.ai_assistant.oauth_guard.normalize_oauth_client",
+	},
 	"OAuth Bearer Token": {
 		"after_insert": "ai_assistant.ai_assistant.oauth_guard.revoke_previous_refresh_token",
 	}
