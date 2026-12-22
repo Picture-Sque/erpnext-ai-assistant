@@ -4,6 +4,13 @@ An AI chat agent for **ERPNext / Frappe Desk** built with **FastAPI**, **LangGra
 
 > [!IMPORTANT]
 > **Branch:** `mcp-integration`. Uses **ERPNext port `8080`** consistently (see [Changing the ERPNext port](#changing-the-erpnext-port) if yours differs).
+>
+> | Branch | Status |
+> |---|---|
+> | `mcp-integration` | Current work (use this branch) |
+> | `integration-fixed` | Older rollback version from before the MCP work |
+> | `main` | Older code without the MCP server |
+> | `feat/mcp-oauth` | Already merged into `mcp-integration` — do not use |
 
 ---
 
@@ -41,13 +48,29 @@ flowchart LR
 > [!NOTE]
 > The helper commands below assume this repo is cloned to `%USERPROFILE%\ai-assistant-review` (PowerShell: `$env:USERPROFILE\ai-assistant-review`). If you cloned it elsewhere, replace that path.
 
+### Get the Code
+In **PowerShell**:
+```powershell
+cd "$env:USERPROFILE"
+git clone --branch mcp-integration https://github.com/Picture-Sque/erpnext-ai-assistant ai-assistant-review
+cd ai-assistant-review
+git branch --show-current
+```
+- **What you should see:** `git branch --show-current` must print `mcp-integration`.
+- **If you already have the repo:**
+  ```powershell
+  git fetch
+  git switch mcp-integration
+  git pull
+  ```
+
 ### Step 1: Start ERPNext in Docker (`:8080`)
-In **PowerShell**, from your `frappe_docker` folder:
+If you do not already have `frappe_docker`, clone it first (`git clone https://github.com/frappe/frappe_docker`). Then in **PowerShell**, from your `frappe_docker` folder:
 ```powershell
 docker compose -f pwd.yml up -d
 ```
-- **What you should see:** Containers starting, and `http://localhost:8080/api/method/ping` returning `{"message":"pong"}`.
-- **If it fails:** Check `docker ps -a` and Docker Desktop logs.
+- **What you should see:** Containers starting; once `create-site` finishes (may take a few minutes on first boot), `http://localhost:8080/api/method/ping` returns `{"message":"pong"}` and Desk loads with user `Administrator` / password `admin`.
+- **If it fails:** Check `docker ps -a` and `docker logs frappe_docker-create-site-1`.
 
 ### Step 2: Apply the Permanent Nginx `Host $http_host` Fix
 By default, `frappe_docker`'s `frontend` container generates `/etc/nginx/conf.d/frappe.conf` on every start with `proxy_set_header Host $host;`, which strips `:8080` from OAuth URLs. Fix this permanently with a Compose override so it survives restarts and recreates.
@@ -98,18 +121,43 @@ docker exec frappe_docker-backend-1 bench --site frontend clear-cache
 - **What you should see:** `ai_assistant` listed in `bench --site frontend list-apps` *(from-zero install not tested; verified on existing container)*.
 - **If it fails:** Ensure `frappe_docker-backend-1` is healthy (`docker ps`). Note: `ai_assistant` lives only in `backend-1`'s container layer — if `backend-1` is recreated, you must re-run this step *(not tested)*.
 
-### Step 4: Configure `agent/.env`
-1. Copy `agent\.env.example` to `agent\.env`:
+### Step 4: Install Python Dependencies, Create Keys, & Configure `agent/.env`
+1. Install Python dependencies first (needed for `cryptography` in the key generation command below), then copy `agent\.env.example` to `agent\.env`:
    ```powershell
+   pip install -r agent\requirements.txt
    Copy-Item agent\.env.example agent\.env
    ```
-2. Generate your Fernet encryption key (in **PowerShell**):
-   ```powershell
-   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-   ```
-3. Edit `agent\.env` and fill in at minimum:
-   - `JWT_SECRET=<strong-random-secret>`
-   - `CREDENTIAL_ENC_KEY=<fernet-key-from-above>`
+
+#### Create Each Key
+
+| Key | What it is for | How to get it | Where it goes |
+|---|---|---|---|
+| `JWT_SECRET` | Signs and verifies session JWTs shared between ERPNext and the agent | `python -c "import secrets; print(secrets.token_urlsafe(48))"` | `agent\.env` (`JWT_SECRET`) **and** `site_config.json` (`jwt_secret`) |
+| `CREDENTIAL_ENC_KEY` | Fernet key encrypting ERPNext session cookies inside JWTs | `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` | `agent\.env` (`CREDENTIAL_ENC_KEY`) **and** `site_config.json` (`credential_enc_key`) |
+| `ERPNEXT_API_KEY`, `ERPNEXT_API_SECRET` | Service credentials for a dedicated low-privilege ERPNext user | ERPNext Desk -> **User** form -> **API Access** -> **Generate Keys** | `agent\.env` only |
+| `GROQ_API_KEY` | Authenticates LLM calls to Groq | [console.groq.com/keys](https://console.groq.com/keys) -> **Create API Key** | `agent\.env` only |
+| `MCP_OAUTH_ALLOWED_CLIENT_IDS` | Allows only your ERPNext OAuth Client to sign in to MCP | ERPNext Desk -> **OAuth Client** (created in [Section 6 Step 1](#step-1-create-the-oauth-client-in-erpnext-desk)) | `agent\.env` only |
+
+- **Generate `JWT_SECRET` and `CREDENTIAL_ENC_KEY` (in PowerShell):**
+  ```powershell
+  python -c "import secrets; print(secrets.token_urlsafe(48))"
+  python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+  ```
+  > [!IMPORTANT]
+  > `JWT_SECRET` and `CREDENTIAL_ENC_KEY` in `agent/.env` **must match** `jwt_secret` and `credential_enc_key` in ERPNext's `site_config.json` (Step 5) character for character. If `JWT_SECRET` does not match, the agent and MCP server reject Desk tokens with `401 Unauthorized`; if `CREDENTIAL_ENC_KEY` does not match, decrypting the session fails with `Invalid session credentials in token` (`401`).
+- **Create `ERPNEXT_API_KEY` and `ERPNEXT_API_SECRET`:**
+  1. In ERPNext Desk (`http://localhost:8080`), open **User** -> **New** and create a dedicated service user (for example `ai-agent@example.com`).
+  2. Assign only the business roles the assistant needs (such as `Sales User`, `Sales Manager`, `Purchase User`, `Purchase Manager`, `Stock User`, `Stock Manager`, `Accounts User`, `Accounts Manager`, `Item Manager`). **Never** assign `System Manager` or `Script Manager`.
+  3. Scroll to the **API Access** section on that User form, click **Generate Keys**, and copy both **API Key** and **API Secret** immediately (**API Secret is shown only once**).
+- **Create `GROQ_API_KEY`:** Sign in at [https://console.groq.com/keys](https://console.groq.com/keys), click **Create API Key**, and copy the key (shown once).
+- **Set `MCP_OAUTH_ALLOWED_CLIENT_IDS`:** Leave empty for now if you are only testing the chat widget; fill it in after creating the OAuth Client in [Section 6 Step 1](#step-1-create-the-oauth-client-in-erpnext-desk).
+
+> [!CAUTION]
+> **Never commit `agent/.env` or share keys.** `agent/.env` is gitignored. If a key or secret leaks, immediately regenerate it (User -> **API Access** -> **Generate Keys** in ERPNext, revoke/rotate on Groq, or generate new `JWT_SECRET` / `CREDENTIAL_ENC_KEY` in both `agent/.env` and `site_config.json` and restart services).
+
+2. Edit `agent\.env` and fill in:
+   - `JWT_SECRET=<your-generated-jwt-secret>`
+   - `CREDENTIAL_ENC_KEY=<your-generated-fernet-key>`
    - `CORS_ALLOWED_ORIGINS=http://localhost:8080`
    - `ERPNEXT_BASE_URL=http://localhost:8080`
    - `ERPNEXT_PUBLIC_BASE_URL=http://localhost:8080`
@@ -117,7 +165,7 @@ docker exec frappe_docker-backend-1 bench --site frontend clear-cache
    - `ERPNEXT_API_SECRET=<low-privilege-agent-user-secret>`
    - `GROQ_API_KEY=<your-groq-api-key>`
    - `MCP_AUTH_MODE=both`
-   - `MCP_OAUTH_ALLOWED_CLIENT_IDS=<client-id-from-erpnext-oauth-client>` (see Section 6)
+   - `MCP_OAUTH_ALLOWED_CLIENT_IDS=<fill-in-after-Section-6-Step-1>`
    - `MCP_ALLOW_INSECURE_DEV=1` (local `http://localhost` only; keep `0` in production)
 
 ### Step 5: Add Matching Keys to ERPNext `site_config.json` *(not tested from scratch)*
@@ -148,10 +196,9 @@ powershell -ExecutionPolicy Bypass -File .\sync_frontend_to_docker.ps1
   docker exec frappe_docker-backend-1 bench --site frontend clear-cache
   ```
 
-### Step 7: Install Agent Dependencies & Start the Chat Agent (`:8000`)
+### Step 7: Start the Chat Agent (`:8000`)
 In **PowerShell**, from the repo root:
 ```powershell
-pip install -r agent\requirements.txt
 cd agent
 $env:PYTHONPATH = ".."
 uvicorn main:app --host 127.0.0.1 --port 8000
@@ -260,10 +307,35 @@ Sign in to `http://localhost:8080` as Administrator, open **OAuth Client** -> **
 Save and copy the generated **Client ID** into `MCP_OAUTH_ALLOWED_CLIENT_IDS` in `agent\.env`, then restart `start_mcp.ps1`.
 
 ### Step 2: Allow the Redirect URI in `site_config.json`
-Add `"mcp_oauth_extra_redirect_uris": ["https://antigravity.google/oauth-callback"]` to `/home/frappe/frappe-bench/sites/frontend/site_config.json` in `frappe_docker-backend-1` and run `bench --site frontend clear-cache`.
+If you did not already run this in Section 3 Step 5, run it now so ERPNext's OAuth guard accepts Antigravity's callback URL:
+```powershell
+docker exec frappe_docker-backend-1 bench --site frontend set-config mcp_oauth_extra_redirect_uris https://antigravity.google/oauth-callback
+docker exec frappe_docker-backend-1 bench --site frontend clear-cache
+```
 
-### Step 3: Connect Antigravity CLI (`agy`)
-1. Add the server to `~/.gemini/config/mcp_config.json` (on Windows: `%USERPROFILE%\.gemini\config\mcp_config.json`):
+### Step 3: Antigravity CLI (`agy`) from Zero
+
+> [!WARNING]
+> Anything an external AI CLI reads through MCP is sent to that tool's provider. For Antigravity CLI, Google's terms allow it to collect and use interactions data — use a test site, or get company approval before connecting it to real business data. See the official [Antigravity CLI README](https://github.com/google-antigravity/antigravity-cli).
+
+1. **Install Antigravity CLI on Windows** (see [https://antigravity.google](https://antigravity.google)):
+   - **PowerShell:**
+     ```powershell
+     irm https://antigravity.google/cli/install.ps1 | iex
+     ```
+   - **Command Prompt (alternative):**
+     ```bat
+     curl -fsSL https://antigravity.google/cli/install.cmd -o install.cmd && install.cmd && del install.cmd
+     ```
+   Close and reopen your terminal so `PATH` updates, then verify *(fresh install not tested here; verified `agy.exe` on existing install)*:
+   - **Command Prompt:** `where agy`
+   - **PowerShell:** `where.exe agy` (should print `...\AppData\Local\agy\bin\agy.exe`)
+2. **Create and open an empty folder** in a **new terminal** (separate window from `start_mcp.ps1`, so the CLI cannot read local repo files or bypass MCP with shell/`curl` calls):
+   ```powershell
+   mkdir "$env:USERPROFILE\erpnext-mcp-chat" -Force | Out-Null
+   cd "$env:USERPROFILE\erpnext-mcp-chat"
+   ```
+3. **Add the MCP server config** in `%USERPROFILE%\.gemini\config\mcp_config.json` (create parent folders if needed):
    ```json
    {
      "mcpServers": {
@@ -276,8 +348,10 @@ Add `"mcp_oauth_extra_redirect_uris": ["https://antigravity.google/oauth-callbac
      }
    }
    ```
-2. Open a **new terminal** (different window from `start_mcp.ps1`) in an **empty folder** (so the CLI cannot inspect local repo files or bypass MCP with shell/`curl` commands).
-3. Run `agy`, run `/mcp`, choose `erpnext` -> **Authenticate**, sign in to ERPNext in your browser, approve, and paste the authorization code if prompted.
+4. **First launch & Google sign-in:** Run `agy`. On first launch, complete the Google sign-in in your browser and choose to **trust** the empty `erpnext-mcp-chat` folder when prompted *(first-time onboarding prompts not tested in this session)*.
+5. **Authenticate with ERPNext:** Inside `agy`, run `/mcp`, select `erpnext` -> **Authenticate**, sign in to ERPNext in your browser, approve the `mcp.read` access, and paste the authorization code into `agy` if prompted.
+6. **First test question:** Ask *"How many Sales Orders are there in ERPNext?"*
+   - **What success looks like:** `agy` shows an `erpnext` MCP tool call (`get_count` on `Sales Order`, **not** a shell/PowerShell/`curl` command) and returns the exact count from ERPNext.
 
 ### Step 4: Connect Claude Code (Alternative)
 ```bash
@@ -349,6 +423,54 @@ erpnext-ai-assistant/
 └── docs/                   # Design, migration, write-access, and handover docs
 ```
 
+### How Requests Are Checked
+
+Both paths end at the shared `mcp_erpnext` layer and ERPNext's own permission checks, but they enforce different layers along the way:
+
+```mermaid
+flowchart TD
+    Chat[Chat Widget :8000] --> G[LangGraph: Skill Role Check + Write Registry + Yes/No]
+    G -->|Writes, preflight, verification| Direct[Direct: mcp_erpnext.crud]
+    G -->|Reads: TOOL_BACKEND=direct| Direct
+    G -->|Reads: TOOL_BACKEND=mcp| InMem[In-Process InMemoryMCPClient]
+
+    CLI[External CLI :8010] --> Auth[Bearer Auth: OAuth 2.1 / Desk JWT]
+    Auth --> Policy[MCP Schema + Policy: read-only, 6 read tools]
+    InMem --> Policy
+    Policy --> Direct
+    Direct --> Guard[protected.py + ERPNextClient] --> ERP[(ERPNext Permissions)]
+```
+
+| Check | Chatbot (`direct`) | Chatbot (`mcp`) | External CLI (`:8010`) |
+|---|---|---|---|
+| **Skill role check** (`skills/*/SKILL.md`) | Yes (reads & writes) | Yes (reads & writes) | **No** (`run_report` checks `REPORT_ALLOWLIST` roles only) |
+| **MCP schema & policy** (`mcp_erpnext/policy.py`) | No | Yes (reads only) | Yes (read-only; 6 read tools only) |
+| **Write registry** (`mcp_erpnext/write_registry.py`) | Yes (writes) | Yes (writes stay direct) | Blocked (read-only; writes refused) |
+| **Allowed documents & protected settings** (`crud.py`, `protected.py`) | Yes | Yes | Yes |
+| **ERPNext permissions** (DocType & User Permissions) | Yes (caller's session) | Yes (caller's session) | Yes (caller's token; `mcp.read` OAuth guard) |
+
+> [!WARNING]
+> **Skill role checks do not apply to the CLI.** External CLI agents can call `get_list`, `get_document`, `search_document`, `get_count`, and `aggregate` on any whitelisted DocType. Any data a user must not see **must be blocked in ERPNext permissions** (Role Permissions and User Permissions).
+
+**Why `ERPNEXT_STRICT_IDENTITY` must stay `true`:** When `true`, `ERPNextClient`, `InMemoryMCPClient`, and `write_registry` fail closed whenever no active user `RequestContext` is present, preventing any silent fallback to the shared service key (`ERPNEXT_API_KEY` / `ERPNEXT_API_SECRET`).
+
+### `TOOL_BACKEND`: `direct` or `mcp`
+
+`TOOL_BACKEND` (in `agent/.env`) controls how the **chat agent** (`:8000`) executes **read** calls:
+
+```mermaid
+flowchart LR
+    Adapter[agent/tools/adapter.py] -->|TOOL_BACKEND=direct| GT[generic_tools -> mcp_erpnext.crud]
+    Adapter -->|TOOL_BACKEND=mcp - reads only| Mem[InMemoryMCPClient -> policy.py -> mcp_erpnext.crud]
+    Adapter -->|Writes, check_permission, write-verification reads| GT
+```
+
+- **`direct` (default):** Calls `generic_tools` -> `mcp_erpnext.crud` directly.
+- **`mcp`:** Routes eligible reads (`get_list`, `get_document`, `search_document`, `get_count`, `aggregate`) through `InMemoryMCPClient` **in-process** inside the FastAPI agent. It does **not** need the standalone MCP HTTP server on port `8010`.
+- **What never changes:** Writes (`create_document`, `update_document`, `convert_document`, `submit_document`, `cancel_document`, `delete_document`), `check_permission`, `get_default_company` / `get_default_warehouse`, and post-write verification reads inside `write_verification_scope()` **always** stay direct.
+- **No fallback to `direct`:** If `TOOL_BACKEND=mcp` and an MCP read fails, the adapter returns a `system_error` envelope and never falls back to `direct`.
+- **How to switch:** Change `TOOL_BACKEND=mcp` (or `direct`) in `agent/.env` and restart the FastAPI agent on port `8000`. Use `direct` as the rollback path; use `mcp` when you want chatbot reads validated by MCP schemas/policy and logged as `mcp:*` audit rows.
+
 ### Security Model
 
 Several independent layers protect every operation:
@@ -395,7 +517,7 @@ Several independent layers protect every operation:
 | `MCP_OAUTH_SCOPE` | Required OAuth scope | `mcp.read` |
 | `MCP_OAUTH_CACHE_SECONDS` | Validated token cache TTL (max 30s, never past token expiry) | `30` |
 | `MCP_OAUTH_RATE_LIMIT` | Failed token checks per client IP per minute before 429 | `20` |
-| `MCP_SERVER_COMMAND`, `MCP_TIMEOUT` | Command and timeout (seconds) when `TOOL_BACKEND=mcp` | current Python, `30` |
+| `MCP_SERVER_COMMAND`, `MCP_TIMEOUT` | Read only by the STDIO client (`ERPNextMCPClient` in `agent/tools/mcp_client.py`); unused by default in-process `InMemoryMCPClient` mode | current Python, `30` |
 | `GROQ_MODEL`, `GROQ_API_KEY` | LLM provider settings | `openai/gpt-oss-120b` |
 
 `AGENT_AUTH_TOKEN` is a legacy static-token option. `GEMINI_API_KEY` is not used.
@@ -430,6 +552,7 @@ Run both unit suites from the repository root with neutral env vars so a live ER
 6. **Limited reference resolution:** `"that customer"` and the last created document resolve, but `"that sales order"` is not reliable across arbitrary later turns.
 7. **Not verified live:** Orders that are partly delivered/received/billed, conversion by a restricted user, items needing batch/serial numbers, and OAuth CLI sign-in by a **restricted, non-admin user**.
 8. **Audit logs:** Have no retention policy or tamper protection.
+9. **External CLI data sharing:** Anything an external AI CLI reads through MCP is sent to that tool's provider. For Antigravity CLI, Google's terms allow it to collect and use interactions data — use a test site, or get company approval before connecting it to real business data ([Antigravity CLI README](https://github.com/google-antigravity/antigravity-cli)).
 
 ### Contributing & Documentation
 
