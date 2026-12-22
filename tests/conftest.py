@@ -22,6 +22,11 @@ import pytest
 # Both conftest files use the same path so one test session sees one database.
 os.environ["SQLITE_AUDIT_DB_PATH"] = os.path.join(tempfile.gettempdir(), "erpnext_assistant_test_audit.db")
 
+# load_dotenv does not override a variable that is already set, even when it is empty,
+# so setting these here prevents tests from picking up OAuth settings from a local agent/.env.
+for _name in ("MCP_OAUTH_ALLOWED_CLIENT_IDS", "MCP_ALLOW_INSECURE_DEV", "MCP_AUTH_MODE", "ERPNEXT_PUBLIC_BASE_URL"):
+    os.environ[_name] = ""
+
 _ALL_OPS = ("create", "update", "submit", "cancel", "delete")
 _TEST_ROLES = ["System Manager", "Administrator"]
 

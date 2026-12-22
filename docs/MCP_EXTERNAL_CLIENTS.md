@@ -13,21 +13,21 @@ The server also sends the model a short set of rules when it connects (read-only
 Local test over STDIO (no token needed). The server reads ERPNext with the service key in its environment, so every user sees what that service user sees, and the roles are whatever `MCP_USER_ROLES` says. Use this for development only.
 
 ```
-claude mcp add erpnext --env ERPNEXT_BASE_URL=http://localhost:8081 --env ERPNEXT_API_KEY=... --env ERPNEXT_API_SECRET=... --env MCP_USER_ID=me --env MCP_USER_ROLES="Sales User" --env PYTHONPATH=<repo root> -- <python> -m mcp_erpnext.server --transport stdio
+claude mcp add erpnext --env ERPNEXT_BASE_URL=http://localhost:8080 --env ERPNEXT_API_KEY=... --env ERPNEXT_API_SECRET=... --env MCP_USER_ID=me --env MCP_USER_ROLES="Sales User" --env PYTHONPATH=<repo root> -- <python> -m mcp_erpnext.server --transport stdio
 ```
 
-Per-user access over HTTP with OAuth sign-in (no token to copy) is described in the README section "Signing in with OAuth" and `docs/MCP_OAUTH_DESIGN.md`. The Desk-token route below still works while `MCP_AUTH_MODE` is `both` or `legacy`.
+Per-user access over HTTP with OAuth 2.1 sign-in (recommended, no token to copy) is described in [README.md](../README.md#6-using-it-from-a-cli-through-mcp) and `docs/MCP_OAUTH_DESIGN.md`. On Windows, always start the MCP HTTP server via `scripts/start_mcp.ps1` (with `-ExecutionPolicy Bypass`) so `agent/.env` is loaded.
 
-Per-user access over HTTP, which is how it should be used beyond a laptop. Start the server with `JWT_SECRET` and `CREDENTIAL_ENC_KEY` set to the same values as the ERPNext site, then give the client a token minted by ERPNext for the signed-in user:
-
-1. Sign in to ERPNext Desk in a browser and open `/api/method/ai_assistant.ai_assistant.api.get_readonly_auth_token`. Copy the `token` value.
-2. `claude mcp add --transport http erpnext http://127.0.0.1:8000/mcp --header "Authorization: Bearer <token>"`
-
-The token carries the user's ERPNext session, so reads run with that person's own permissions. It expires after 15 minutes by default (`READONLY_TOKEN_TTL_MINUTES`); after that the client gets a 401 and needs a new token. Claude Desktop and the claude.ai custom connector expect OAuth, which this server does not provide, so they cannot use the HTTP route directly. Gemini CLI takes the same URL and Authorization header in its MCP settings (`httpUrl` and `headers`); that setting was not tested here.
+- **Antigravity CLI (`agy`):** Configure `~/.gemini/config/mcp_config.json` with `"url": "http://127.0.0.1:8010/mcp"` and `"oauth": { "clientId": "<YOUR_OAUTH_CLIENT_ID>" }`, and allow `https://antigravity.google/oauth-callback` in both the ERPNext OAuth Client and `mcp_oauth_extra_redirect_uris` in `site_config.json`.
+- **Desk token fallback (legacy / `MCP_AUTH_MODE=both` or `legacy`):** Sign in to ERPNext Desk (`http://localhost:8080`), open `/api/method/ai_assistant.ai_assistant.api.get_readonly_auth_token`, copy `token`, and run:
+  ```
+  claude mcp add --transport http erpnext http://127.0.0.1:8010/mcp --header "Authorization: Bearer <token>"
+  ```
+  The token expires after 15 minutes by default (`READONLY_TOKEN_TTL_MINUTES`).
 
 ## What was found and fixed
 
-A hand-made or non-Desk token connects fine but every read fails with "No per-user credentials". Failures were returned as ordinary results (`isError` false), write tools were advertised although every call was refused, a 401 had no challenge header, and OAuth discovery returned 401 instead of "not here". A model facing a tool that looks usable and an answer that looks normal tries again, which is the loop that was reported. Now: only usable tools are listed, refusals and failures are flagged as errors with a plain next step, 401s carry `WWW-Authenticate: Bearer`, and `/.well-known/*` returns 404. Also `mcp`, `PyJWT`, `cryptography`, `pydantic` and `PyYAML` were imported but missing from `agent/requirements.txt` and `pyproject.toml`; a fresh install could not start the server. They are declared now (`mcp>=2.3.0`; the server uses the 2.x API).
+A hand-made or non-Desk token connects fine but every read fails with "No per-user credentials". Failures were returned as ordinary results (`isError` false), write tools were advertised although every call was refused, a 401 had no challenge header, and OAuth discovery returned 401 instead of a clean challenge/404. Now: only usable tools are listed, refusals and failures are flagged as errors with a plain next step, 401s carry `WWW-Authenticate: Bearer`, OAuth 2.1 discovery and token verification are supported when `MCP_OAUTH_ALLOWED_CLIENT_IDS` is configured, and `mcp`, `PyJWT`, `cryptography`, `pydantic` and `PyYAML` are declared in `agent/requirements.txt` and `pyproject.toml`.
 
 ## The Yes/No confirmation
 
@@ -37,7 +37,7 @@ It lives in the chat assistant (the LangGraph workflow), not in the MCP server. 
 
 | In the chat assistant | In MCP today | Suggested |
 |---|---|---|
-| Intent skills (22+) with role rules per skill | Not present; reads follow the user's ERPNext permissions | Expose the skill descriptions and example questions as an MCP resource or prompt so a model knows what to ask |
+| Intent skills (43) with role rules per skill | Not present; reads follow the user's ERPNext permissions | Expose the skill descriptions and example questions as an MCP resource or prompt so a model knows what to ask |
 | Name to ID resolution (a customer or item named loosely) | `search_document` only | Say in the instructions to search first, then read by exact name |
 | Yes/No confirmation, stale-document check, duplicate checks | Not needed while read-only | Server-side prepare and execute, only if writes are ever opened |
 | Conversions, submit offers, the write registry | Registry and script block apply to every caller; conversion is chat-only | Keep chat-only |
